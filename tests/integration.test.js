@@ -1,0 +1,68 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import mysql from 'mysql2/promise';
+import sharp from 'sharp';
+import 'dotenv/config';
+import {scryptSync,randomBytes} from 'node:crypto';
+let rootCookie;
+async function createOwner(value){const created=await request('/admin/accounts','POST',{name:value.name,agency:value.agency,email:value.email},rootCookie);assert.equal(created.status,201,JSON.stringify(created.data));const login=await request('/auth/login','POST',{email:value.email,password:created.data.temporaryPassword});const changed=await request('/auth/password','POST',{currentPassword:created.data.temporaryPassword,newPassword:value.password},login.cookie);return {...changed,status:201};}
+
+const database='marketing_test_'+Date.now();
+const server=spawn(process.execPath,['src/server.js'],{env:{...process.env,PORT:'3001',DB_NAME:database},stdio:['ignore','pipe','pipe']});
+let output='';server.stdout.on('data',v=>output+=v);server.stderr.on('data',v=>output+=v);
+const base='http://127.0.0.1:3001/api';
+async function request(path,method='GET',body,cookie=''){const response=await fetch(base+path,{method,headers:{...(body instanceof FormData?{}:{'Content-Type':'application/json'}),Cookie:cookie,Origin:'http://localhost:4200'},body:body instanceof FormData?body:body?JSON.stringify(body):undefined});const data=await response.json().catch(()=>({}));return {status:response.status,data,cookie:response.headers.get('set-cookie')?.split(';')[0]};}
+function client(overrides={}){return {name:'Cliente di verifica',sector:'Marketing',contact_name:'Referente',email:'client@example.com',phone:'',address:'',vat_number:'',instagram:'',tiktok:'@cliente_test',facebook:'https://facebook.com/cliente.test',website:'',drive_url:'https://drive.google.com/drive/folders/test-folder',monthly_fee:850,shootings_per_month:2,reels_per_month:4,posts_per_month:2,stories_per_month:0,payment_day:31,start_date:'2026-01-01',end_date:'',color:'#f97316',notes:'Accordi riservati',...overrides};}
+test('Account, privacy, clienti e calendari persistenti e separati',async t=>{
+ t.after(async()=>{server.kill('SIGTERM');await new Promise(resolve=>server.once('exit',resolve));const connection=await mysql.createConnection({host:process.env.DB_HOST,port:Number(process.env.DB_PORT),user:process.env.DB_USER,password:process.env.DB_PASSWORD});await connection.query('DROP DATABASE `'+database+'`');await connection.end();});
+ for(let i=0;i<100;i++){try{if((await request('/health')).status===200)break;}catch{}await new Promise(r=>setTimeout(r,100));if(i===99)throw new Error(output);}
+const bootstrap=await mysql.createConnection({host:process.env.DB_HOST,port:Number(process.env.DB_PORT),user:process.env.DB_USER,password:process.env.DB_PASSWORD,database});const salt=randomBytes(16).toString('hex'),key=scryptSync('Root-test-password!',salt,64).toString('hex');const versionRoot=(await request('/privacy')).data.version;await bootstrap.query("INSERT INTO owners (name,agency,email,password_hash,role,privacy_version) VALUES ('Root','MV TechCore','root@test.example',?,'platform_admin',?)",[salt+':'+key,versionRoot]);await bootstrap.end();rootCookie=(await request('/auth/login','POST',{email:'root@test.example',password:'Root-test-password!'})).cookie;
+ let cookie,cookieB,clientId,eventId,version;
+ await t.test('anonimo non può leggere i clienti',async()=>assert.equal((await request('/clients')).status,401));
+ await t.test('registrazione, sessione e privacy obbligatoria',async()=>{const r=await createOwner({name:'Manuel',agency:'MV TechCore',email:'owner@example.com',password:'Test-password-123!'});assert.equal(r.status,201);assert.equal(r.data.privacyAccepted,false);cookie=r.cookie;assert.ok(cookie);assert.equal((await request('/clients','GET',null,cookie)).status,403);version=(await request('/privacy')).data.version;const accept=await request('/auth/privacy','POST',{accepted:true,version},cookie);assert.equal(accept.status,200);assert.equal(accept.data.privacyAccepted,true);});
+ await t.test('creazione cliente e modifica persistente',async()=>{const r=await request('/clients','POST',client(),cookie);assert.equal(r.status,201,JSON.stringify(r.data));clientId=r.data.id;assert.equal(r.data.monthly_fee,850);assert.equal(r.data.tiktok,'@cliente_test');assert.equal(r.data.facebook,'https://facebook.com/cliente.test');const edited=await request('/clients/'+clientId,'PUT',client({name:'Cliente aggiornato'}),cookie);assert.equal(edited.status,200);const stored=(await request('/clients','GET',null,cookie)).data[0];assert.equal(stored.name,'Cliente aggiornato');assert.equal(stored.tiktok,'@cliente_test');assert.equal(stored.facebook,'https://facebook.com/cliente.test');assert.equal(stored.drive_url,'https://drive.google.com/drive/folders/test-folder');assert.equal((await request('/clients','POST',client({drive_url:'javascript:alert(1)'}),cookie)).status,400);assert.equal((await request('/clients','POST',client({drive_url:'https://example.com/folder'}),cookie)).status,400);assert.equal((await request('/clients','POST',client({start_date:'2026-02-31'}),cookie)).status,400);});
+ await t.test('canone automatico unico e ultimo giorno del mese',async()=>{const first=await request('/events?month=2026-02','GET',null,cookie);assert.equal(first.status,200);assert.equal(first.data.length,1);assert.equal(first.data[0].event_date,'2026-02-28');assert.equal(first.data[0].amount,850);eventId=first.data[0].id;assert.equal((await request('/events?month=2026-02','GET',null,cookie)).data.length,1);const paid=await request('/events/'+eventId,'PUT',{...first.data[0],status:'paid'},cookie);assert.equal(paid.status,200);assert.equal((await request('/events?month=2026-02','GET',null,cookie)).data[0].status,'paid');});
+ await t.test('workflow editoriale salvato senza duplicati',async()=>{const row={client_id:clientId,scheduled_date:'2026-02-12',title:'Nuovo reel',content_type:'reel',pos:true,vis:true,cop:false,app:false,pub:false,notes:'Copy da scrivere'};assert.equal((await request('/editorial','PUT',row,cookie)).status,200);assert.equal((await request('/editorial','PUT',{...row,cop:true},cookie)).status,200);const r=await request('/editorial?month=2026-02','GET',null,cookie);assert.equal(r.data.length,1);assert.equal(r.data[0].cop,1);});
+ await t.test('shooting con data, orario, luogo e stato',async()=>{const r=await request('/events','POST',{client_id:clientId,kind:'shooting',title:'Shooting in sede',event_date:'2026-02-18',event_time:'09:30',duration_minutes:90,location:'Pescara',amount:0,status:'planned',notes:'Portare luci'},cookie);assert.equal(r.status,201,JSON.stringify(r.data));assert.equal((await request('/events/'+r.data.id,'PUT',{...r.data,status:'done'},cookie)).status,200);});
+ await t.test('colori account persistenti',async()=>{assert.equal((await request('/settings','PUT',{primaryColor:'#f97316',accentColor:'#38bdf8'},cookie)).status,200);assert.equal((await request('/auth/me','GET',null,cookie)).data.primaryColor,'#f97316');});
+ await t.test('caricamento logo con verifica del contenuto',async()=>{const png=await sharp({create:{width:20,height:20,channels:4,background:'#f97316'}}).png().toBuffer();const form=new FormData();form.append('logo',new Blob([png],{type:'image/png'}),'logo.png');const r=await request('/clients/'+clientId+'/logo','POST',form,cookie);assert.equal(r.status,200,JSON.stringify(r.data));const image=await fetch(base+'/clients/'+clientId+'/logo',{headers:{Cookie:cookie}});assert.equal(image.status,200);assert.ok(image.headers.get('content-type').includes('image/webp'));const bad=new FormData();bad.append('logo',new Blob(['not an image'],{type:'image/png'}),'bad.png');assert.equal((await request('/clients/'+clientId+'/logo','POST',bad,cookie)).status,400);});
+ await t.test('secondo account non può leggere o modificare dati altrui',async()=>{const r=await createOwner({name:'Secondo',agency:'Altra agenzia',email:'other@example.com',password:'Other-password-123!'});cookieB=r.cookie;await request('/auth/privacy','POST',{accepted:true,version},cookieB);assert.deepEqual((await request('/clients','GET',null,cookieB)).data,[]);assert.equal((await request('/clients/'+clientId,'PUT',client(),cookieB)).status,404);assert.equal((await request('/clients/'+clientId+'/logo','GET',null,cookieB)).status,404);assert.equal((await request('/editorial','PUT',{client_id:clientId,scheduled_date:'2026-02-12',title:'',content_type:'post',pos:false,vis:false,cop:false,app:false,pub:false,notes:''},cookieB)).status,404);assert.equal((await request('/events/'+eventId,'PUT',{client_id:clientId,kind:'payment',title:'Canone',event_date:'2026-02-28',event_time:'',duration_minutes:60,location:'',amount:1,status:'paid',notes:''},cookieB)).status,404);});
+ await t.test('login, credenziali errate e logout',async()=>{assert.equal((await request('/auth/login','POST',{email:'owner@example.com',password:'incorrect'})).status,401);const r=await request('/auth/login','POST',{email:'owner@example.com',password:'Test-password-123!'});assert.equal(r.status,200);assert.equal(r.data.privacyAccepted,true);await request('/auth/logout','POST',null,r.cookie);assert.equal((await request('/auth/me','GET',null,r.cookie)).status,401);});
+ await t.test('accessi controllati, permessi e dati finanziari protetti',async()=>{
+ assert.equal((await request('/auth/register','POST',{})).status,403);
+ assert.equal((await request('/admin/accounts','GET',null,cookie)).status,403);
+ const staff=await request('/team','POST',{name:'Collaboratore',email:'staff@example.com',permissions:{'clients.view':true,'editorial.view':true,'editorial.vis':true,'payments.view':true}},cookie);
+ assert.equal(staff.status,201,JSON.stringify(staff.data));
+ let login=await request('/auth/login','POST',{email:'staff@example.com',password:staff.data.temporaryPassword});
+ assert.equal((await request('/clients','GET',null,login.cookie)).status,403);
+ login=await request('/auth/password','POST',{currentPassword:staff.data.temporaryPassword,newPassword:'Employee-password-123!'},login.cookie);
+ assert.equal(login.status,200);const staffCookie=login.cookie;
+ await request('/auth/privacy','POST',{accepted:true,version},staffCookie);
+ const clients=await request('/clients','GET',null,staffCookie);assert.equal(clients.status,200);assert.equal('monthly_fee' in clients.data[0],false);assert.equal('payment_day' in clients.data[0],false);assert.equal('notes' in clients.data[0],false);
+ const events=await request('/events?month=2026-02','GET',null,staffCookie);assert.ok(events.data.every(e=>e.kind==='payment' && !('amount' in e)));
+ assert.equal((await request('/clients/'+clientId,'PUT',client(),staffCookie)).status,403);
+ assert.equal((await request('/team','GET',null,staffCookie)).status,403);
+ const row=(await request('/editorial?month=2026-02','GET',null,staffCookie)).data[0];const payload={...row,pos:!!row.pos,vis:!row.vis,cop:!!row.cop,app:!!row.app,pub:!!row.pub};
+ assert.equal((await request('/editorial','PUT',payload,staffCookie)).status,200);
+ assert.equal((await request('/editorial','PUT',{...payload,cop:!payload.cop},staffCookie)).status,403);
+ assert.equal((await request('/preferences/logo-size','PUT',{logoSize:180},staffCookie)).data.logoSize,180);
+ assert.notEqual((await request('/auth/me','GET',null,cookie)).data.logoSize,180);
+ assert.equal((await request('/team/'+staff.data.account.id,'PUT',{name:'Collaboratore',enabled:true,permissions:{}},cookieB)).status,404);
+ assert.equal((await request('/team/'+staff.data.account.id,'PUT',{name:'Collaboratore',enabled:true,permissions:{'clients.view':true,'finances.view':true,'finances.edit':true}},cookie)).status,200);
+ assert.equal((await request('/auth/me','GET',null,staffCookie)).status,401);
+ const financialLogin=await request('/auth/login','POST',{email:'staff@example.com',password:'Employee-password-123!'});
+ const financeClient=(await request('/clients','GET',null,financialLogin.cookie)).data[0];
+ assert.equal((await request('/clients/'+clientId,'PUT',{...financeClient,monthly_fee:900},financialLogin.cookie)).status,200);
+ assert.equal((await request('/clients/'+clientId,'PUT',{...financeClient,name:'Non autorizzato'},financialLogin.cookie)).status,403);
+ assert.equal((await request('/team/'+staff.data.account.id,'PUT',{name:'Collaboratore',enabled:true,permissions:{}},cookie)).status,200);
+ assert.equal((await request('/clients','GET',null,staffCookie)).status,401);
+ login=await request('/auth/login','POST',{email:'staff@example.com',password:'Employee-password-123!'});
+ assert.equal((await request('/clients','GET',null,login.cookie)).status,403);
+ const ownerId=(await request('/auth/me','GET',null,cookieB)).data.id;
+ assert.equal((await request('/admin/accounts/'+ownerId,'PUT',{enabled:false},rootCookie)).status,200);
+ assert.equal((await request('/auth/me','GET',null,cookieB)).status,401);
+ });
+ await t.test('archiviazione conserva il cliente e lo toglie dai calendari',async()=>{assert.equal((await request('/clients/'+clientId+'/archive','POST',{},cookie)).status,200);assert.deepEqual((await request('/clients','GET',null,cookie)).data,[]);assert.deepEqual((await request('/editorial?month=2026-02','GET',null,cookie)).data,[]);});
+ const conn=await mysql.createConnection({host:process.env.DB_HOST,port:Number(process.env.DB_PORT),user:process.env.DB_USER,password:process.env.DB_PASSWORD,database});const [rows]=await conn.query('SELECT logo_file FROM clients WHERE id=?',[clientId]);await conn.end();if(rows[0]?.logo_file){const {unlink}=await import('node:fs/promises');await unlink('uploads/'+rows[0].logo_file);}
+});
